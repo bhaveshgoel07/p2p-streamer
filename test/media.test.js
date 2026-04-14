@@ -6,6 +6,7 @@ test("guessMimeType covers frontend assets", () => {
   assert.equal(guessMimeType("index.html"), "text/html; charset=utf-8");
   assert.equal(guessMimeType("app.css"), "text/css; charset=utf-8");
   assert.equal(guessMimeType("bundle.js"), "text/javascript; charset=utf-8");
+  assert.equal(guessMimeType("playlist.m3u8"), "application/vnd.apple.mpegurl");
 });
 
 test("parseRange handles explicit ranges", () => {

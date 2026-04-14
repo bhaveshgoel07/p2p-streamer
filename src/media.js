@@ -1,6 +1,7 @@
 import path from "node:path";
 
 const DIRECT_PLAY_EXTENSIONS = new Set([".mp4", ".m4v", ".webm", ".ogv", ".ogg"]);
+const HLS_COPY_EXTENSIONS = new Set([".mp4", ".m4v"]);
 const VIDEO_EXTENSIONS = new Set([
   ".mp4",
   ".m4v",
@@ -26,6 +27,7 @@ const MIME_TYPES = new Map([
   [".mjs", "text/javascript; charset=utf-8"],
   [".json", "application/json; charset=utf-8"],
   [".txt", "text/plain; charset=utf-8"],
+  [".m3u8", "application/vnd.apple.mpegurl"],
   [".svg", "image/svg+xml"],
   [".ico", "image/x-icon"],
   [".png", "image/png"],
@@ -73,6 +75,10 @@ export function isSubtitleFile(fileName = "") {
 
 export function isDirectPlayable(fileName = "") {
   return DIRECT_PLAY_EXTENSIONS.has(getExtension(fileName));
+}
+
+export function isHlsCopyCompatible(fileName = "") {
+  return HLS_COPY_EXTENSIONS.has(getExtension(fileName));
 }
 
 export function describeTorrentFile(file, index) {
