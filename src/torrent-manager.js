@@ -3,17 +3,17 @@ import fs from "node:fs";
 import { promises as fsPromises } from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import chokidar from "chokidar";
 import WebTorrent from "webtorrent";
-import { BOOTSTRAP_BYTES, DOWNLOADS_DIR, STATUS_STREAMING_WINDOW_MS, TORRENTS_DIR } from "./config.js";
 import {
-  describeTorrentFile,
-  guessMimeType,
-  isDirectPlayable,
-  parseRange,
-  pickDefaultVideo,
-  selectSubtitleTracks,
-  srtToVtt
-} from "./media.js";
+  BOOTSTRAP_BYTES,
+  DOWNLOADS_DIR,
+  HLS_SEGMENT_SECONDS,
+  STATUS_STREAMING_WINDOW_MS,
+  TEMP_DIR,
+  TORRENTS_DIR
+} from "./config.js";
+import { describeTorrentFile, guessMimeType, isDirectPlayable, pickDefaultVideo, selectSubtitleTracks, srtToVtt } from "./media.js";
 
 async function fileExists(targetPath) {
   try {
@@ -28,9 +28,29 @@ function withResolvers() {
   return Promise.withResolvers();
 }
 
+async function emptyDirectory(targetPath) {
+  await fsPromises.mkdir(targetPath, { recursive: true });
+  const entries = await fsPromises.readdir(targetPath, { withFileTypes: true });
+
+  await Promise.all(
+    entries.map((entry) => fsPromises.rm(path.join(targetPath, entry.name), { recursive: true, force: true }))
+  );
+}
+
+function formatFfmpegExit(code, signal) {
+  if (signal) {
+    return `ffmpeg exited from signal ${signal}`;
+  }
+
+  return `ffmpeg exited with code ${code}`;
+}
+
 export class TorrentManager {
-  constructor({ db }) {
+  constructor({ db, blobContainerClient = null, cdnBaseUrl = "", containerName = "streams" }) {
     this.db = db;
+    this.blobContainerClient = blobContainerClient;
+    this.cdnBaseUrl = cdnBaseUrl.replace(/\/+$/, "");
+    this.containerName = containerName;
     this.client = new WebTorrent({
       natUpnp: false,
       natPmp: false,
@@ -45,11 +65,20 @@ export class TorrentManager {
   async init() {
     await fsPromises.mkdir(TORRENTS_DIR, { recursive: true });
     await fsPromises.mkdir(DOWNLOADS_DIR, { recursive: true });
+    await fsPromises.mkdir(TEMP_DIR, { recursive: true });
+
+    if (this.blobContainerClient) {
+      await this.blobContainerClient.createIfNotExists();
+    }
   }
 
   shutdown() {
     for (const runtime of this.runtimeSessions.values()) {
-      runtime.transcodeProcess?.kill("SIGTERM");
+      if (runtime.hlsJob) {
+        this.disposeHlsJob(runtime.hlsJob).catch((error) => {
+          console.error("Failed to dispose HLS job:", error);
+        });
+      }
     }
 
     this.client.destroy();
@@ -63,7 +92,9 @@ export class TorrentManager {
     const snapshot = {
       ...record,
       files: record.files ?? [],
-      subtitleTracks: selectSubtitleTracks(record.files ?? [], record.selectedFileIndex)
+      subtitleTracks: selectSubtitleTracks(record.files ?? [], record.selectedFileIndex),
+      hlsReady: Boolean(runtime?.hlsJob?.playlistUploadedAt),
+      hlsState: record.selectedFileIndex == null ? "idle" : runtime?.hlsJob?.state ?? "pending"
     };
 
     if (!runtime?.torrent) {
@@ -76,7 +107,7 @@ export class TorrentManager {
 
     if (snapshot.errorMessage) {
       status = "error";
-    } else if (runtime.transcodeProcess) {
+    } else if (runtime.hlsJob && !runtime.hlsJob.playlistUploadedAt) {
       status = "transcoding";
     } else if (torrent.done) {
       status = "completed";
@@ -100,7 +131,9 @@ export class TorrentManager {
       downloadSpeed: torrent.downloadSpeed,
       uploadSpeed: torrent.uploadSpeed,
       numPeers: torrent.numPeers,
-      progressRatio: torrent.progress
+      progressRatio: torrent.progress,
+      hlsReady: Boolean(runtime.hlsJob?.playlistUploadedAt),
+      hlsState: snapshot.selectedFileIndex == null ? "idle" : runtime.hlsJob?.state ?? "pending"
     };
   }
 
@@ -114,6 +147,12 @@ export class TorrentManager {
 
     if (!record) {
       return null;
+    }
+
+     if (record.selectedFileIndex != null) {
+      this.ensureHlsPipeline(id).catch((error) => {
+        console.error(`Failed to prepare HLS pipeline for ${id}:`, error);
+      });
     }
 
     return this.createSnapshot(record, this.runtimeSessions.get(id));
@@ -175,7 +214,7 @@ export class TorrentManager {
       attachPromise: readyDeferred.promise,
       readyDeferred,
       lastStreamAt: 0,
-      transcodeProcess: null
+      hlsJob: null
     };
 
     this.runtimeSessions.set(id, runtime);
@@ -333,14 +372,19 @@ export class TorrentManager {
     }
 
     const playbackMode = isDirectPlayable(file.name) ? "direct" : "transcode";
-
-    return this.db.updateSession(id, {
+    const updated = this.db.updateSession(id, {
       selectedFileIndex: fileIndex,
       playbackMode,
-      mimeType: playbackMode === "direct" ? guessMimeType(file.name) : "video/mp4",
+      mimeType: "application/vnd.apple.mpegurl",
       status: "buffering",
       errorMessage: null
     });
+
+    this.ensureHlsPipeline(id).catch((error) => {
+      console.error(`Failed to prepare HLS pipeline for ${id}:`, error);
+    });
+
+    return updated;
   }
 
   async getSelectedMedia(id) {
@@ -387,36 +431,225 @@ export class TorrentManager {
     runtime.torrent.critical(pieceStart, pieceEnd);
   }
 
-  async createDirectStream(id, rangeHeader) {
-    const { record, runtime, file } = await this.getSelectedMedia(id);
-    const range = parseRange(rangeHeader, file.length);
-
-    if (!range) {
-      throw new Error("Invalid range header.");
+  getPlaylistUrl(id, origin = "") {
+    if (this.cdnBaseUrl) {
+      return `${this.cdnBaseUrl}/${encodeURIComponent(this.containerName)}/${encodeURIComponent(id)}/playlist.m3u8`;
     }
 
-    this.boostRange(id, range.start, range.end);
-    runtime.lastStreamAt = Date.now();
-
-    return {
-      mode: "direct",
-      mimeType: record.mimeType || guessMimeType(file.name),
-      length: file.length,
-      stream: file.createReadStream({
-        start: range.start,
-        end: range.end
-      }),
-      range
-    };
+    const baseOrigin = origin.replace(/\/+$/, "");
+    return `${baseOrigin}/api/hls/${encodeURIComponent(id)}/playlist.m3u8`;
   }
 
-  async createTranscodeStream(id) {
-    const { runtime, file } = await this.getSelectedMedia(id);
+  getLocalHlsPath(id, artifactName) {
+    return path.join(TEMP_DIR, id, artifactName);
+  }
+
+  async ensureHlsPipeline(id) {
+    const runtime = await this.waitForReady(id);
+    const record = this.db.getSession(id);
+
+    if (!record || record.selectedFileIndex == null) {
+      return null;
+    }
+
+    const file = runtime.torrent?.files[record.selectedFileIndex];
+
+    if (!file) {
+      throw new Error("Selected file is unavailable.");
+    }
+
+    if (runtime.hlsJob && runtime.hlsJob.fileIndex === record.selectedFileIndex && !runtime.hlsJob.disposed) {
+      return runtime.hlsJob;
+    }
+
+    if (runtime.hlsJob) {
+      await this.disposeHlsJob(runtime.hlsJob);
+    }
+
+    const tempDir = path.join(TEMP_DIR, id);
+    await emptyDirectory(tempDir);
+
+    if (this.blobContainerClient) {
+      await this.clearRemoteArtifacts(id);
+    }
+
+    const job = {
+      sessionId: id,
+      fileIndex: record.selectedFileIndex,
+      tempDir,
+      watcher: null,
+      process: null,
+      sourceStream: null,
+      state: "preparing",
+      playlistUploadedAt: null,
+      pendingUploads: new Set(),
+      mode: null,
+      fallbackAttempted: false,
+      disposed: false
+    };
+
+    runtime.hlsJob = job;
+    await this.startArtifactWatcher(job);
+    await this.startHlsJob(job, runtime, file, false);
+
+    return job;
+  }
+
+  async startArtifactWatcher(job) {
+    const onArtifact = (artifactPath) => {
+      this.handleHlsArtifact(job, artifactPath).catch((error) => {
+        console.error(`Failed to publish ${artifactPath}:`, error);
+        job.state = "error";
+        this.db.updateSession(job.sessionId, {
+          status: "error",
+          errorMessage: error instanceof Error ? error.message : String(error)
+        });
+      });
+    };
+
+    const watcher = chokidar.watch(job.tempDir, {
+      ignoreInitial: false,
+      awaitWriteFinish: {
+        stabilityThreshold: 600,
+        pollInterval: 100
+      }
+    });
+
+    job.watcher = watcher;
+    watcher.on("add", onArtifact);
+    watcher.on("change", onArtifact);
+
+    await new Promise((resolve, reject) => {
+      watcher.once("ready", resolve);
+      watcher.once("error", reject);
+    });
+  }
+
+  async clearRemoteArtifacts(sessionId) {
+    if (!this.blobContainerClient) {
+      return;
+    }
+
+    const prefix = `${sessionId}/`;
+
+    for await (const blob of this.blobContainerClient.listBlobsFlat({ prefix })) {
+      await this.blobContainerClient.deleteBlob(blob.name).catch(() => {});
+    }
+  }
+
+  async handleHlsArtifact(job, artifactPath) {
+    if (job.disposed) {
+      return;
+    }
+
+    const artifactName = path.basename(artifactPath);
+
+    if (artifactName.endsWith(".tmp") || (!artifactName.endsWith(".ts") && artifactName !== "playlist.m3u8")) {
+      return;
+    }
+
+    const runtime = this.runtimeSessions.get(job.sessionId);
+
+    if (runtime) {
+      runtime.lastStreamAt = Date.now();
+    }
+
+    if (!this.blobContainerClient) {
+      if (artifactName === "playlist.m3u8") {
+        job.playlistUploadedAt = Date.now();
+        job.state = "ready";
+      }
+      return;
+    }
+
+    job.state = "uploading";
+    const uploadPromise = this.blobContainerClient.getBlockBlobClient(`${job.sessionId}/${artifactName}`).uploadFile(artifactPath, {
+      blobHTTPHeaders: {
+        blobContentType: guessMimeType(artifactName)
+      }
+    });
+
+    job.pendingUploads.add(uploadPromise);
+
+    try {
+      await uploadPromise;
+
+      if (artifactName === "playlist.m3u8") {
+        job.playlistUploadedAt = Date.now();
+        job.state = "ready";
+      } else {
+        await fsPromises.unlink(artifactPath).catch(() => {});
+      }
+    } finally {
+      job.pendingUploads.delete(uploadPromise);
+    }
+  }
+
+  async startHlsJob(job, runtime, file, forceTranscode) {
+    const { ffmpeg, sourceStream, mode } = this.createTranscodeStream(job.sessionId, {
+      file,
+      outputDir: job.tempDir,
+      forceTranscode
+    });
 
     runtime.lastStreamAt = Date.now();
-    runtime.transcodeProcess?.kill("SIGTERM");
+    job.state = "processing";
+    job.mode = mode;
+    job.process = ffmpeg;
+    job.sourceStream = sourceStream;
 
-    const sourceStream = file.createReadStream();
+    const finalize = async (message) => {
+      if (job.disposed || runtime.hlsJob !== job) {
+        return;
+      }
+
+      if (!message) {
+        if (job.playlistUploadedAt) {
+          job.state = "ready";
+        }
+        return;
+      }
+
+      if (job.mode === "copy" && !job.fallbackAttempted) {
+        job.fallbackAttempted = true;
+        await emptyDirectory(job.tempDir);
+        await this.clearRemoteArtifacts(job.sessionId);
+        await this.startHlsJob(job, runtime, file, true);
+        return;
+      }
+
+      job.state = "error";
+      this.db.updateSession(job.sessionId, {
+        status: "error",
+        errorMessage: message
+      });
+    };
+
+    ffmpeg.stderr.on("data", () => {
+      runtime.lastStreamAt = Date.now();
+    });
+
+    ffmpeg.once("close", (code, signal) => {
+      job.process = null;
+      job.sourceStream = null;
+      finalize(code === 0 ? null : formatFfmpegExit(code, signal)).catch((error) => {
+        console.error(`Failed to finalize HLS job for ${job.sessionId}:`, error);
+      });
+    });
+
+    ffmpeg.once("error", (error) => {
+      job.process = null;
+      job.sourceStream = null;
+      finalize(error instanceof Error ? error.message : String(error)).catch((innerError) => {
+        console.error(`Failed to finalize errored HLS job for ${job.sessionId}:`, innerError);
+      });
+    });
+  }
+
+  createTranscodeStream(id, { file, outputDir, forceTranscode = false }) {
+    const playlistPath = path.join(outputDir, "playlist.m3u8");
+    const segmentPath = path.join(outputDir, "segment_%05d.ts");
+    const useCopyMode = file.playableDirect && !forceTranscode;
     const args = [
       "-hide_banner",
       "-loglevel",
@@ -427,51 +660,77 @@ export class TorrentManager {
       "0:v:0",
       "-map",
       "0:a:0?",
-      "-c:v",
-      "libx264",
-      "-preset",
-      "veryfast",
-      "-movflags",
-      "frag_keyframe+empty_moov+faststart",
-      "-pix_fmt",
-      "yuv420p",
-      "-c:a",
-      "aac",
-      "-b:a",
-      "160k",
-      "-f",
-      "mp4",
-      "pipe:1"
+      "-sn"
     ];
 
+    if (useCopyMode) {
+      args.push("-c:v", "copy", "-c:a", "copy", "-bsf:v", "h264_mp4toannexb");
+    } else {
+      args.push(
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-pix_fmt",
+        "yuv420p",
+        "-force_key_frames",
+        `expr:gte(t,n_forced*${HLS_SEGMENT_SECONDS})`,
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k"
+      );
+    }
+
+    args.push(
+      "-f",
+      "hls",
+      "-hls_time",
+      String(HLS_SEGMENT_SECONDS),
+      "-hls_list_size",
+      "0",
+      "-hls_flags",
+      "independent_segments+temp_file",
+      "-hls_segment_filename",
+      segmentPath,
+      playlistPath
+    );
+
     const ffmpeg = spawn("ffmpeg", args, {
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "ignore", "pipe"]
+    });
+    const sourceStream = file.createReadStream();
+
+    sourceStream.on("error", () => {
+      ffmpeg.kill("SIGTERM");
     });
 
-    runtime.transcodeProcess = ffmpeg;
+    ffmpeg.stdin.on("error", () => {
+      sourceStream.destroy();
+    });
+
     sourceStream.pipe(ffmpeg.stdin);
 
-    ffmpeg.once("close", () => {
-      runtime.transcodeProcess = null;
-    });
-
-    ffmpeg.once("error", () => {
-      runtime.transcodeProcess = null;
-    });
-
-    ffmpeg.stderr.on("data", () => {
-      runtime.lastStreamAt = Date.now();
-    });
-
     return {
-      mode: "transcode",
-      mimeType: "video/mp4",
-      stream: ffmpeg.stdout,
-      dispose: () => {
-        sourceStream.destroy();
-        ffmpeg.kill("SIGTERM");
-      }
+      id,
+      mode: useCopyMode ? "copy" : "transcode",
+      ffmpeg,
+      sourceStream
     };
+  }
+
+  async disposeHlsJob(job) {
+    job.disposed = true;
+    job.sourceStream?.destroy();
+    job.process?.kill("SIGTERM");
+    await job.watcher?.close();
+    await Promise.allSettled([...job.pendingUploads]);
+
+    const runtime = this.runtimeSessions.get(job.sessionId);
+
+    if (runtime?.hlsJob === job) {
+      runtime.hlsJob = null;
+    }
   }
 
   async readSubtitle(id, fileIndex) {

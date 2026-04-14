@@ -35,6 +35,19 @@ function parseSession(row) {
   };
 }
 
+function parseRoom(row) {
+  if (!row) {
+    return null;
+  }
+
+  return {
+    roomId: row.room_id,
+    sessionId: row.session_id,
+    hostId: row.host_id,
+    createdAt: row.created_at
+  };
+}
+
 export class AppDatabase {
   constructor(filename) {
     fs.mkdirSync(path.dirname(filename), { recursive: true });
@@ -65,6 +78,16 @@ export class AppDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
       ON sessions(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS rooms (
+        room_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id),
+        host_id TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_rooms_session_id
+      ON rooms(session_id);
     `);
 
     this.insertStmt = this.db.prepare(`
@@ -110,6 +133,19 @@ export class AppDatabase {
         :progressRatio,
         :createdAt,
         :updatedAt
+      )
+    `);
+    this.insertRoomStmt = this.db.prepare(`
+      INSERT INTO rooms (
+        room_id,
+        session_id,
+        host_id,
+        created_at
+      ) VALUES (
+        :roomId,
+        :sessionId,
+        :hostId,
+        :createdAt
       )
     `);
   }
@@ -198,5 +234,39 @@ export class AppDatabase {
 
   updateProgress(id, progressSeconds) {
     return this.updateSession(id, { progressSeconds });
+  }
+
+  createRoom({ roomId, sessionId, hostId }) {
+    const createdAt = nowIso();
+    this.insertRoomStmt.run({
+      roomId,
+      sessionId,
+      hostId,
+      createdAt
+    });
+
+    return this.getRoom(roomId);
+  }
+
+  getRoom(roomId) {
+    const row = this.db.prepare("SELECT * FROM rooms WHERE room_id = ?").get(roomId);
+    return parseRoom(row);
+  }
+
+  getRoomBySessionId(sessionId) {
+    const row = this.db.prepare("SELECT * FROM rooms WHERE session_id = ?").get(sessionId);
+    return parseRoom(row);
+  }
+
+  linkRoomSession(roomId, sessionId) {
+    this.db
+      .prepare(`
+        UPDATE rooms
+        SET session_id = ?
+        WHERE room_id = ?
+      `)
+      .run(sessionId, roomId);
+
+    return this.getRoom(roomId);
   }
 }

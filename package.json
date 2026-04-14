@@ -17,6 +17,11 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
+    "@azure/storage-blob": "^12.31.0",
+    "@azure/web-pubsub": "^1.2.0",
+    "chokidar": "^5.0.0",
+    "hls.js": "^1.6.16",
+    "nanoid": "^5.1.7",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "webtorrent": "^2.5.18"

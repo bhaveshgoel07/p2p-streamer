@@ -3,13 +3,37 @@ import { promises as fsPromises } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { URL } from "node:url";
-import { DB_PATH, HOST, PORT, PUBLIC_DIR } from "./config.js";
+import { BlobServiceClient } from "@azure/storage-blob";
+import { WebPubSubServiceClient } from "@azure/web-pubsub";
+import { nanoid } from "nanoid";
+import {
+  AZURE_CDN_BASE_URL,
+  AZURE_STORAGE_CONNECTION_STRING,
+  AZURE_STORAGE_CONTAINER,
+  AZURE_WEB_PUBSUB_CONNECTION_STRING,
+  AZURE_WEB_PUBSUB_HUB,
+  DB_PATH,
+  HOST,
+  PORT,
+  PUBLIC_DIR
+} from "./config.js";
 import { AppDatabase as Database } from "./db.js";
 import { guessMimeType } from "./media.js";
 import { TorrentManager } from "./torrent-manager.js";
 
 const db = new Database(DB_PATH);
-const manager = new TorrentManager({ db });
+const blobContainerClient = AZURE_STORAGE_CONNECTION_STRING
+  ? BlobServiceClient.fromConnectionString(AZURE_STORAGE_CONNECTION_STRING).getContainerClient(AZURE_STORAGE_CONTAINER)
+  : null;
+const webPubSubClient = AZURE_WEB_PUBSUB_CONNECTION_STRING
+  ? new WebPubSubServiceClient(AZURE_WEB_PUBSUB_CONNECTION_STRING, AZURE_WEB_PUBSUB_HUB)
+  : null;
+const manager = new TorrentManager({
+  db,
+  blobContainerClient,
+  cdnBaseUrl: AZURE_CDN_BASE_URL,
+  containerName: AZURE_STORAGE_CONTAINER
+});
 
 function sendJson(response, statusCode, payload) {
   response.writeHead(statusCode, {
@@ -62,6 +86,59 @@ function buildSafeDownloadName(input, fallback) {
   return normalized || fallback;
 }
 
+async function getSessionForResponse(sessionId) {
+  try {
+    return await manager.getSession(sessionId);
+  } catch (error) {
+    console.error(`Failed to fully hydrate session ${sessionId}:`, error);
+    return db.getSession(sessionId);
+  }
+}
+
+function decorateSession(session, request) {
+  if (!session) {
+    return null;
+  }
+
+  const room = db.getRoomBySessionId(session.id);
+
+  return {
+    ...session,
+    roomId: room?.roomId ?? null,
+    playlistUrl:
+      session.selectedFileIndex != null ? manager.getPlaylistUrl(session.id, getRequestOrigin(request)) : ""
+  };
+}
+
+async function getRoomState(roomId, request) {
+  const room = db.getRoom(roomId);
+
+  if (!room) {
+    return null;
+  }
+
+  const session = await getSessionForResponse(room.sessionId);
+
+  return {
+    room,
+    session: decorateSession(session, request)
+  };
+}
+
+function ensureRoomForSession(sessionId) {
+  const existingRoom = db.getRoomBySessionId(sessionId);
+
+  if (existingRoom) {
+    return existingRoom;
+  }
+
+  return db.createRoom({
+    roomId: nanoid(10),
+    sessionId,
+    hostId: nanoid(12)
+  });
+}
+
 async function serveStatic(requestUrl, response) {
   const urlPath = requestUrl.pathname === "/" ? "/index.html" : requestUrl.pathname;
   const relativePath = path.normalize(urlPath).replace(/^[/\\]+/, "");
@@ -99,47 +176,9 @@ async function handleApi(request, response, requestUrl) {
   }
 
   if (request.method === "GET" && pathname === "/api/torrents") {
-    sendJson(response, 200, { sessions: manager.listSessions() });
-    return;
-  }
-
-  if (request.method === "GET" && pathname.startsWith("/api/torrents/")) {
-    const sessionId = getSessionId(pathname, "/api/torrents/");
-    const session = await manager.getSession(sessionId);
-
-    if (!session) {
-      sendError(response, 404, "Session not found.");
-      return;
-    }
-
-    sendJson(response, 200, { session });
-    return;
-  }
-
-  if (request.method === "POST" && pathname === "/api/torrents/magnet") {
-    const payload = await readJson(request);
-
-    if (!payload.magnet || typeof payload.magnet !== "string") {
-      sendError(response, 400, "A magnet URI is required.");
-      return;
-    }
-
-    const session = await manager.addMagnet(payload.magnet.trim());
-    sendJson(response, 201, { session: manager.createSnapshot(session) });
-    return;
-  }
-
-  if (request.method === "POST" && pathname === "/api/torrents/file") {
-    const payload = await readRequestBody(request);
-    const originalName = request.headers["x-file-name"]?.toString() ?? "upload.torrent";
-
-    if (payload.length === 0) {
-      sendError(response, 400, "Upload body was empty.");
-      return;
-    }
-
-    const session = await manager.addTorrentBuffer(payload, originalName);
-    sendJson(response, 201, { session: manager.createSnapshot(session) });
+    sendJson(response, 200, {
+      sessions: manager.listSessions().map((session) => decorateSession(session, request))
+    });
     return;
   }
 
@@ -153,8 +192,56 @@ async function handleApi(request, response, requestUrl) {
     }
 
     await manager.selectFile(sessionId, payload.fileIndex);
-    const session = await manager.getSession(sessionId);
-    sendJson(response, 200, { session });
+    const session = await getSessionForResponse(sessionId);
+    sendJson(response, 200, { session: decorateSession(session, request) });
+    return;
+  }
+
+  if (request.method === "GET" && /^\/api\/torrents\/[^/]+$/.test(pathname)) {
+    const sessionId = getSessionId(pathname, "/api/torrents/");
+    const session = await getSessionForResponse(sessionId);
+
+    if (!session) {
+      sendError(response, 404, "Session not found.");
+      return;
+    }
+
+    sendJson(response, 200, { session: decorateSession(session, request) });
+    return;
+  }
+
+  if (request.method === "POST" && pathname === "/api/torrents/magnet") {
+    const payload = await readJson(request);
+
+    if (!payload.magnet || typeof payload.magnet !== "string") {
+      sendError(response, 400, "A magnet URI is required.");
+      return;
+    }
+
+    const session = await manager.addMagnet(payload.magnet.trim());
+    const room = ensureRoomForSession(session.id);
+    sendJson(response, 201, {
+      room,
+      session: decorateSession(manager.createSnapshot(session), request)
+    });
+    return;
+  }
+
+  if (request.method === "POST" && pathname === "/api/torrents/file") {
+    const payload = await readRequestBody(request);
+    const originalName = request.headers["x-file-name"]?.toString() ?? "upload.torrent";
+
+    if (payload.length === 0) {
+      sendError(response, 400, "Upload body was empty.");
+      return;
+    }
+
+    const session = await manager.addTorrentBuffer(payload, originalName);
+    const room = ensureRoomForSession(session.id);
+    sendJson(response, 201, {
+      room,
+      session: decorateSession(manager.createSnapshot(session), request)
+    });
     return;
   }
 
@@ -169,8 +256,74 @@ async function handleApi(request, response, requestUrl) {
     }
 
     db.updateProgress(sessionId, positionSeconds);
-    const session = await manager.getSession(sessionId);
-    sendJson(response, 200, { session });
+    const session = await getSessionForResponse(sessionId);
+    sendJson(response, 200, { session: decorateSession(session, request) });
+    return;
+  }
+
+  if (request.method === "POST" && pathname === "/api/rooms") {
+    const payload = await readJson(request);
+
+    if (!payload.sessionId || typeof payload.sessionId !== "string") {
+      sendError(response, 400, "A sessionId is required.");
+      return;
+    }
+
+    const session = await getSessionForResponse(payload.sessionId);
+
+    if (!session) {
+      sendError(response, 404, "Session not found.");
+      return;
+    }
+
+    const room = ensureRoomForSession(payload.sessionId);
+    sendJson(response, 201, {
+      room,
+      session: decorateSession(session, request)
+    });
+    return;
+  }
+
+  if (request.method === "GET" && pathname.startsWith("/api/rooms/")) {
+    const roomId = getSessionId(pathname, "/api/rooms/");
+    const roomState = await getRoomState(roomId, request);
+
+    if (!roomState) {
+      sendError(response, 404, "Room not found.");
+      return;
+    }
+
+    sendJson(response, 200, roomState);
+    return;
+  }
+
+  if (request.method === "GET" && pathname.endsWith("/auth") && pathname.startsWith("/api/room/")) {
+    const roomId = getSessionId(pathname, "/api/room/");
+    const room = db.getRoom(roomId);
+
+    if (!room) {
+      sendError(response, 404, "Room not found.");
+      return;
+    }
+
+    if (!webPubSubClient) {
+      sendError(response, 503, "Azure Web PubSub is not configured.");
+      return;
+    }
+
+    const userId = requestUrl.searchParams.get("userId")?.trim() || nanoid(12);
+    const token = await webPubSubClient.getClientAccessToken({
+      userId,
+      roles: [`webpubsub.joinLeaveGroup.${roomId}`, `webpubsub.sendToGroup.${roomId}`]
+    });
+
+    sendJson(response, 200, {
+      roomId,
+      hostId: room.hostId,
+      hub: AZURE_WEB_PUBSUB_HUB,
+      userId,
+      url: token.url
+    });
     return;
   }
 
@@ -183,7 +336,7 @@ async function handleApi(request, response, requestUrl) {
       return;
     }
 
-    const streamUrl = `${getRequestOrigin(request)}/api/stream/${encodeURIComponent(sessionId)}?v=${encodeURIComponent(session.updatedAt ?? "")}`;
+    const streamUrl = manager.getPlaylistUrl(sessionId, getRequestOrigin(request));
     const playlistName = `${buildSafeDownloadName(session.name || session.infoHash, sessionId)}.m3u`;
 
     response.writeHead(200, {
@@ -204,39 +357,49 @@ async function handleApi(request, response, requestUrl) {
       return;
     }
 
-    if (session.playbackMode === "transcode") {
-      const transcoded = await manager.createTranscodeStream(sessionId);
+    response.writeHead(302, {
+      Location: manager.getPlaylistUrl(sessionId, getRequestOrigin(request)),
+      "Cache-Control": "no-store"
+    });
+    response.end();
+    return;
+  }
 
-      response.writeHead(200, {
-        "Content-Type": transcoded.mimeType,
-        "Cache-Control": "no-store"
-      });
+  if (request.method === "GET" && pathname.startsWith("/api/hls/")) {
+    const [, , , sessionId, artifactRaw] = pathname.split("/");
 
-      transcoded.stream.pipe(response);
-      response.on("close", transcoded.dispose);
+    if (!sessionId || !artifactRaw) {
+      sendError(response, 404, "Not found");
       return;
     }
 
-    const direct = await manager.createDirectStream(sessionId, request.headers.range);
-    const { start, end } = direct.range;
+    const artifactName = path.basename(decodeURIComponent(artifactRaw));
+    const targetPath = manager.getLocalHlsPath(sessionId, artifactName);
+    const expectedRoot = path.resolve(path.dirname(manager.getLocalHlsPath(sessionId, "playlist.m3u8")));
+    const resolvedTarget = path.resolve(targetPath);
 
-    const headers = {
-      "Accept-Ranges": "bytes",
-      "Content-Length": end - start + 1,
-      "Content-Type": direct.mimeType,
-      "Cache-Control": "no-store"
-    };
-
-    if (request.headers.range) {
-      headers["Content-Range"] = `bytes ${start}-${end}/${direct.length}`;
+    if (!resolvedTarget.startsWith(expectedRoot)) {
+      sendError(response, 403, "Forbidden");
+      return;
     }
 
-    response.writeHead(request.headers.range ? 206 : 200, headers);
+    try {
+      const stat = await fsPromises.stat(resolvedTarget);
 
-    direct.stream.pipe(response);
-    response.on("close", () => {
-      direct.stream.destroy();
-    });
+      if (!stat.isFile()) {
+        sendError(response, 404, "Not found");
+        return;
+      }
+
+      response.writeHead(200, {
+        "Content-Type": guessMimeType(artifactName),
+        "Content-Length": stat.size,
+        "Cache-Control": artifactName.endsWith(".m3u8") ? "no-store" : "public, max-age=300"
+      });
+      fs.createReadStream(resolvedTarget).pipe(response);
+    } catch {
+      sendError(response, 404, "Not found");
+    }
     return;
   }
 
